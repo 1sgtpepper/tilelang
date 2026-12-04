@@ -264,7 +264,7 @@ PrimExpr MakeLinearThreadId(const Array<IterVar> &thread_vars) {
   return linear_thread_id;
 }
 
-using SyncConstraintMap = std::unordered_map<Call, std::vector<ConstrSet>,
+using SyncConstraintMap = std::unordered_map<Stmt, std::vector<ConstrSet>,
                                              ObjectPtrHash, ObjectPtrEqual>;
 
 class SyncConstraintCollector : public ConstrVisitor {
@@ -276,13 +276,14 @@ public:
   }
 
 private:
-  void VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_storage_sync()) && op->args.size() == 1) {
-      // A shared Call node can occur under different predicates. Keep every
-      // occurrence so that proving one context cannot authorize another.
-      constraints_[GetRef<Call>(op)].push_back(GetConstrSet());
+  void VisitStmt_(const EvaluateNode *op) final {
+    const auto *call = op->value.as<CallNode>();
+    if (call && call->op.same_as(builtin::tvm_storage_sync()) &&
+        call->args.size() == 1) {
+      // Different statements may share the same Call expression.
+      constraints_[GetRef<Stmt>(op)].push_back(GetConstrSet());
     }
-    ConstrVisitor::VisitExpr_(op);
+    ConstrVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const SBlockNode *op) final {
@@ -302,11 +303,374 @@ private:
   SyncConstraintMap constraints_;
 };
 
+bool IsBitwiseOp(const CallNode *op) {
+  return op->op.same_as(builtin::bitwise_and()) ||
+         op->op.same_as(builtin::bitwise_or()) ||
+         op->op.same_as(builtin::bitwise_xor()) ||
+         op->op.same_as(builtin::bitwise_not()) ||
+         op->op.same_as(builtin::shift_left()) ||
+         op->op.same_as(builtin::shift_right());
+}
+
+bool IsThreadIndexOp(const CallNode *op) {
+  return op->op.same_as(tl::get_warp_idx()) ||
+         op->op.same_as(tl::get_warp_idx_sync()) ||
+         op->op.same_as(tl::get_lane_idx());
+}
+
+void SplitConjuncts(const PrimExpr &condition, Array<PrimExpr> &out) {
+  if (const auto *op = condition.as<AndNode>()) {
+    SplitConjuncts(op->a, out);
+    SplitConjuncts(op->b, out);
+  } else if (const auto *op = condition.as<NotNode>();
+             op && op->a.as<OrNode>()) {
+    const auto *disjunction = op->a.as<OrNode>();
+    SplitConjuncts(!disjunction->a, out);
+    SplitConjuncts(!disjunction->b, out);
+  } else if (const auto *op = condition.as<CallNode>();
+             op && op->op.same_as(builtin::likely())) {
+    SplitConjuncts(op->args[0], out);
+  } else {
+    out.push_back(condition);
+  }
+}
+
+struct ConditionThreadProperty {
+  bool runtime{false};
+  bool block_uniform{true};
+  bool reusable{true};
+};
+
+class ConditionThreadPropertyChecker : public ExprVisitor {
+public:
+  ConditionThreadPropertyChecker(
+      const Array<IterVar> &env_threads,
+      const std::unordered_map<const VarNode *, ConditionThreadProperty> &binds)
+      : env_threads_(env_threads), binds_(binds) {}
+
+  ConditionThreadProperty Analyze(const PrimExpr &expr) {
+    property_ = {};
+    VisitExpr(expr);
+    return property_;
+  }
+
+private:
+  void VisitExpr_(const VarNode *op) final {
+    for (const auto &iv : env_threads_) {
+      if (iv->var.get() == op &&
+          runtime::ThreadScope::Create(iv->thread_tag).rank == 1) {
+        property_.block_uniform = false;
+        return;
+      }
+    }
+    if (auto it = binds_.find(op); it != binds_.end()) {
+      property_.runtime |= it->second.runtime;
+      property_.block_uniform &= it->second.block_uniform;
+      property_.reusable &= it->second.reusable;
+    } else {
+      // Parameters and block indices are runtime values shared by the block.
+      property_.runtime = true;
+    }
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    property_.runtime = true;
+    property_.reusable = false;
+    // Preserve the existing load classification for uniform fragment guards.
+    ExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (IsThreadIndexOp(op)) {
+      property_.block_uniform = false;
+      property_.reusable = false;
+    } else if (!IsBitwiseOp(op) && !op->op.same_as(builtin::likely()) &&
+               !op->op.same_as(builtin::if_then_else())) {
+      property_.runtime = true;
+      property_.reusable = false;
+      if (op->op.same_as(tl::get_warp_group_idx()) ||
+          op->op.same_as(tl::tl_shuffle_elect())) {
+        property_.block_uniform = false;
+      }
+    }
+    ExprVisitor::VisitExpr_(op);
+  }
+
+  ConditionThreadProperty property_;
+  const Array<IterVar> &env_threads_;
+  const std::unordered_map<const VarNode *, ConditionThreadProperty> &binds_;
+};
+
+/*!
+ * \brief Try to prove that every thread reaches the same verdict on
+ *        \p condition, using the live constraint set as premises.
+ *
+ * `CanProve` quantifies over the free variables, so this is the
+ * `forall unknowns, forall tx1, tx2` question -- which is how `tx < n` comes
+ * out uniform under `assume(n % 128 == 0)`. Only ever *adds* uniformity to
+ * the syntactic estimate: failing to prove agreement is not a proof of the
+ * reverse.
+ */
+bool IsBlockUniformCondition(const ConstrSet &cset,
+                             const Array<IterVar> &env_threads,
+                             const PrimExpr &condition) {
+  Map<Var, PrimExpr> sub1, sub2;
+  for (const auto &iv : env_threads) {
+    if (runtime::ThreadScope::Create(iv->thread_tag).rank != 1)
+      continue;
+    sub1.Set(iv->var, Var(iv->var->name_hint + "<T1>", iv->var.dtype()));
+    sub2.Set(iv->var, Var(iv->var->name_hint + "<T2>", iv->var.dtype()));
+  }
+  if (sub1.empty()) {
+    // Nothing is indexed by a thread, so the condition cannot diverge.
+    return true;
+  }
+  ConstrSet c1 =
+      cset.RenameFrom("<T1>", sub1, std::nullopt, /*rename_ranges=*/false);
+  ConstrSet c2 =
+      cset.RenameFrom("<T2>", sub2, std::nullopt, /*rename_ranges=*/false);
+  arith::Analyzer analyzer;
+  c1.ToConstraints().Merge(c2.ToConstraints()).Populate(analyzer);
+  PrimExpr lhs = Substitute(condition, sub1);
+  PrimExpr rhs = Substitute(condition, sub2);
+  // Spelled out rather than as an equality so that it stays a boolean query.
+  PrimExpr agree =
+      tirx::Or(tirx::And(lhs, rhs), tirx::And(tirx::Not(lhs), tirx::Not(rhs)));
+  return analyzer.CanProve(agree);
+}
+
+struct ThreadGuards {
+  Array<PrimExpr> predicates;
+  bool runtime_divergent{false};
+  bool reusable{true};
+};
+
+// The planner queries a branch under its enclosing premises. The rewriter
+// instead needs every enclosing guard that a barrier must pass to be reached.
+ThreadGuards AnalyzeThreadGuards(const ConstrSet &context,
+                                 const Array<IterVar> &threads,
+                                 const Optional<PrimExpr> &branch = {}) {
+  ThreadGuards guards;
+  ConstrSet premises;
+  Map<Var, PrimExpr> bindings;
+  std::unordered_map<const VarNode *, ConditionThreadProperty> bound_properties;
+  ConditionThreadPropertyChecker checker(threads, bound_properties);
+
+  auto analyze = [&](const PrimExpr &condition) {
+    Array<PrimExpr> conjuncts;
+    SplitConjuncts(Substitute(condition, bindings), conjuncts);
+    for (const PrimExpr &conjunct : conjuncts) {
+      auto property = checker.Analyze(conjunct);
+      guards.reusable &= property.reusable;
+      if (!property.runtime) {
+        guards.predicates.push_back(conjunct);
+      } else if (!property.block_uniform &&
+                 (!property.reusable ||
+                  !IsBlockUniformCondition(premises, threads, conjunct))) {
+        guards.runtime_divergent = true;
+      }
+    }
+  };
+
+  for (const Constr &fact : context.constrs_) {
+    if (fact.kind == Constr::kBindValue) {
+      PrimExpr value = Substitute(fact.value, bindings);
+      auto property = checker.Analyze(value);
+      bound_properties[fact.var.get()] = property;
+      if (value.dtype().is_scalar() &&
+          SideEffect(value) <= CallEffectKind::kPure) {
+        bindings.Set(fact.var, value);
+      }
+    } else if (!branch.defined()) {
+      if (fact.kind == Constr::kConstr) {
+        analyze(fact.value);
+      } else if (!checker.Analyze(fact.range->min).block_uniform ||
+                 !checker.Analyze(fact.range->extent).block_uniform) {
+        guards.runtime_divergent = true;
+      }
+    }
+    // Proving a guard under itself would only establish agreement among the
+    // participating lanes, which is insufficient for a full-block barrier.
+    premises.constrs_.push_back(fact);
+  }
+  if (branch.defined()) {
+    analyze(branch.value());
+  }
+  return guards;
+}
+
+struct WarpParticipation {
+  int64_t count{0};
+  uint64_t mask{0};
+  bool full{false};
+  bool split{false};
+};
+
+// TVM folds integer arithmetic and shifts. Rebuild constant bitwise calls
+// using its eager-folding constructors before running the usual simplifier.
+class FoldThreadPredicate : public ExprMutator {
+public:
+  PrimExpr Evaluate(const PrimExpr &predicate, const Map<Var, PrimExpr> &coords,
+                    int64_t thread, int warp_size) {
+    thread_ = thread;
+    warp_size_ = warp_size;
+    return analyzer_.Simplify(VisitExpr(Substitute(predicate, coords)));
+  }
+
+private:
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    PrimExpr expr = ExprMutator::VisitExpr_(op);
+    const auto *call = expr.as<CallNode>();
+    if (IsThreadIndexOp(call)) {
+      if (call->args.size() > 1) {
+        return expr;
+      }
+      int64_t warp_size = warp_size_;
+      if (!call->args.empty()) {
+        PrimExpr size = analyzer_.Simplify(call->args[0]);
+        const auto *constant = as_const_int(size);
+        if (!constant) {
+          return expr;
+        }
+        if (*constant > 0) {
+          warp_size = *constant;
+        }
+      }
+      int64_t value = call->op.same_as(tl::get_lane_idx())
+                          ? thread_ % warp_size
+                          : thread_ / warp_size;
+      return make_const(call->dtype, value);
+    }
+    if (!IsBitwiseOp(call)) {
+      return expr;
+    }
+    PrimExpr lhs = analyzer_.Simplify(call->args[0]);
+    if (call->op.same_as(builtin::bitwise_not())) {
+      DataType dtype = lhs.dtype();
+      if (dtype.is_int() && dtype.bits() > 1) {
+        return lhs ^ make_const(dtype, -1);
+      }
+      if (dtype.is_uint() && dtype.bits() < 64) {
+        return lhs ^ make_const(dtype, (uint64_t{1} << dtype.bits()) - 1);
+      }
+      return expr;
+    }
+    PrimExpr rhs = analyzer_.Simplify(call->args[1]);
+    if (op->op.same_as(builtin::bitwise_and())) {
+      return lhs & rhs;
+    }
+    if (op->op.same_as(builtin::bitwise_or())) {
+      return lhs | rhs;
+    }
+    if (op->op.same_as(builtin::bitwise_xor())) {
+      return lhs ^ rhs;
+    }
+    return Call(call->dtype, call->op, {lhs, rhs});
+  }
+
+  arith::Analyzer analyzer_;
+  int64_t thread_{0};
+  int warp_size_{0};
+};
+
+std::optional<WarpParticipation>
+EvaluateThreadGuards(const Array<PrimExpr> &predicates,
+                     const std::array<IterVar, 3> &axes, int warp_size,
+                     const Optional<arith::ConstIntBound> &x_bound) {
+  if (predicates.empty()) {
+    WarpParticipation full;
+    full.full = true;
+    return full;
+  }
+  std::array<int64_t, 3> extents;
+  int64_t threads = 1;
+  for (size_t axis = 0; axis < axes.size(); ++axis) {
+    const Range &domain = axes[axis]->dom;
+    const int64_t *extent = as_const_int(domain->extent);
+    if (!is_zero(domain->min) || !extent || *extent <= 0 ||
+        *extent > 64LL * warp_size / threads) {
+      return std::nullopt;
+    }
+    extents[axis] = *extent;
+    threads *= *extent;
+  }
+
+  // The live bounds enclose all participants. Prove the reverse using a
+  // fresh analyzer so an assumed guard cannot certify holes in the interval.
+  if (x_bound.defined() && threads == extents[0]) {
+    int64_t begin = x_bound.value()->min_value;
+    int64_t end = x_bound.value()->max_value;
+    if (0 <= begin && begin <= end && end < threads) {
+      arith::Analyzer proof;
+      const Var &x = axes[0]->var;
+      proof.Bind(x,
+                 Range::FromMinExtent(make_const(x.dtype(), begin),
+                                      make_const(x.dtype(), end - begin + 1)));
+      for (size_t axis = 1; axis < axes.size(); ++axis) {
+        const Var &var = axes[axis]->var;
+        proof.Bind(var, make_const(var.dtype(), 0));
+      }
+      if (std::all_of(predicates.begin(), predicates.end(),
+                      [&](const PrimExpr &p) {
+                        return is_one(proof.rewrite_simplify(p));
+                      })) {
+        WarpParticipation group;
+        group.count = end - begin + 1;
+        group.full = group.count == threads;
+        group.split = begin % warp_size != 0 ||
+                      (end + 1 != threads && (end + 1) % warp_size != 0);
+        for (int64_t warp = begin / warp_size; warp <= end / warp_size;
+             ++warp) {
+          group.mask |= uint64_t{1} << warp;
+        }
+        return group;
+      }
+    }
+  }
+
+  FoldThreadPredicate fold;
+  WarpParticipation result;
+  for (int64_t start = 0; start < threads; start += warp_size) {
+    int64_t end = std::min(start + warp_size, threads);
+    int64_t active_lanes = 0;
+    for (int64_t thread = start; thread < end; ++thread) {
+      Map<Var, PrimExpr> coords;
+      int64_t index = thread;
+      for (size_t axis = 0; axis < axes.size(); ++axis) {
+        const Var &var = axes[axis]->var;
+        coords.Set(var, make_const(var.dtype(), index % extents[axis]));
+        index /= extents[axis];
+      }
+      bool active = true;
+      for (const PrimExpr &predicate : predicates) {
+        PrimExpr value = fold.Evaluate(predicate, coords, thread, warp_size);
+        if (!is_const_int(value)) {
+          return std::nullopt;
+        }
+        if (is_zero(value)) {
+          active = false;
+          break;
+        }
+      }
+      active_lanes += active;
+    }
+    if (active_lanes == 0) {
+      continue;
+    }
+    result.count += active_lanes;
+    result.split |= active_lanes != end - start;
+    result.mask |= uint64_t{1} << (start / warp_size);
+  }
+  result.full = result.count == threads;
+  return result;
+}
+
 } // namespace
 
 class ThreadPartialSyncRewriter : public IRMutatorWithAnalyzer {
 public:
   static Stmt Rewrite(Stmt stmt, int warp_size = 32) {
+    ICHECK_GT(warp_size, 0);
     arith::Analyzer analyzer;
     ThreadPartialSyncRewriter rewriter(&analyzer, warp_size);
     rewriter.sync_constraints_ = SyncConstraintCollector::Collect(stmt);
@@ -326,9 +690,10 @@ public:
   }
 
 private:
-  // Thread bounds, participant count, and scope identify a barrier. Proven
-  // dense groups use an empty scope to allow reuse across storage scopes.
-  using BarrierKey = std::tuple<std::array<int64_t, 6>, size_t, std::string>;
+  // Known groups are keyed by their warp mask. When participation is
+  // unresolved, retain the legacy scope and bounds key.
+  using BarrierKey = std::tuple<std::array<int64_t, 6>, size_t, std::string,
+                                std::optional<uint64_t>>;
 
   explicit ThreadPartialSyncRewriter(arith::Analyzer *analyzer, int warp_size)
       : IRMutatorWithAnalyzer(analyzer), warp_size_(warp_size) {}
@@ -348,53 +713,86 @@ private:
           return IRMutatorWithAnalyzer::VisitStmt_(op);
         }
 
-        return ProcessSharedSync_(GetRef<Call>(call), scope);
+        return ProcessSharedSync_(GetRef<Stmt>(op), GetRef<Call>(call), scope);
       }
     }
     return IRMutatorWithAnalyzer::VisitStmt_(op);
   }
 
-  Stmt ProcessSharedSync_(const Call &call, const std::string &scope) {
-    // Get thread bounds
-    auto bound_tx = analyzer_->const_int_bound(tx_);
-    auto bound_ty = analyzer_->const_int_bound(ty_);
-    auto bound_tz = analyzer_->const_int_bound(tz_);
-
-    // Check if all threads are participating (full extent)
-    if (IsFullThreadExtent(tx_, bound_tx) &&
-        IsFullThreadExtent(ty_, bound_ty) &&
-        IsFullThreadExtent(tz_, bound_tz)) {
-      return Evaluate(IRMutatorWithAnalyzer::VisitExpr_(call.get()));
+  Stmt ProcessSharedSync_(const Stmt &stmt, const Call &call,
+                          const std::string &scope) {
+    bool reusable = true;
+    std::optional<WarpParticipation> group;
+    const std::array<IterVar, 3> axes{tx_, ty_, tz_};
+    if (auto it = sync_constraints_.find(stmt); it != sync_constraints_.end()) {
+      Optional<arith::ConstIntBound> x_bound;
+      if (it->second.size() == 1) {
+        x_bound = analyzer_->const_int_bound(tx_);
+      }
+      for (const ConstrSet &context : it->second) {
+        ThreadGuards guards = AnalyzeThreadGuards(context, env_threads_);
+        if (guards.runtime_divergent) {
+          group.reset();
+          break;
+        }
+        auto participation =
+            EvaluateThreadGuards(guards.predicates, axes, warp_size_, x_bound);
+        if (!participation) {
+          group.reset();
+          break;
+        }
+        ICHECK(!participation->split)
+            << "[ThreadSync] Cannot lower a required shared-memory sync "
+               "inside a divergent region whose participating threads are not "
+               "warp-uniform.";
+        if (group && (group->full != participation->full ||
+                      group->mask != participation->mask)) {
+          // A statement may be reused under distinct guards. Never use one
+          // occurrence's participants as proof for the other.
+          group.reset();
+          break;
+        }
+        group = participation;
+        reusable &= guards.reusable;
+      }
     }
 
-    // Prove that every thread in the bounding box participates before sharing
-    // an ID across scopes. A successful proof also avoids enumeration.
-    auto dense_count =
-        TryGetDenseThreadCount_(call, {bound_tx, bound_ty, bound_tz});
-    size_t thread_count = dense_count
-                              ? *dense_count
-                              : CalculateThreadExtent(tx_, bound_tx) *
-                                    CalculateThreadExtent(ty_, bound_ty) *
-                                    CalculateThreadExtent(tz_, bound_tz);
-    BarrierKey key{{bound_tx->min_value, bound_tx->max_value,
-                    bound_ty->min_value, bound_ty->max_value,
-                    bound_tz->min_value, bound_tz->max_value},
-                   thread_count,
-                   dense_count ? "" : scope};
-    if (thread_count % warp_size_ != 0) {
-      // TODO(lei): This is a workaround for the case where the thread count is
-      // not a multiple of the warp size. we should enhance the pass to analysis
-      // index instead of buffer expression etc. bar.sync requires a
-      // warp-multiple thread count; silently dropping the barrier causes a data
-      // race.
-      LOG(FATAL) << "[ThreadSync] Cannot lower a required shared-memory sync "
-                 << "inside a divergent region with " << thread_count
-                 << " participating threads (not a multiple of " << warp_size_
-                 << "). "
-                 << "Make the guarded thread range a warp multiple.";
+    if (group && group->full) {
+      return Evaluate(call);
+    }
+    if (group && group->count == 0) {
+      return Evaluate(0);
     }
 
-    // Create new sync call with barrier info
+    size_t thread_count;
+    BarrierKey key;
+    if (group) {
+      thread_count = group->count;
+      key = BarrierKey{{}, thread_count, reusable ? "" : scope, group->mask};
+    } else {
+      auto bound_tx = analyzer_->const_int_bound(tx_);
+      auto bound_ty = analyzer_->const_int_bound(ty_);
+      auto bound_tz = analyzer_->const_int_bound(tz_);
+      if (IsFullThreadExtent(tx_, bound_tx) &&
+          IsFullThreadExtent(ty_, bound_ty) &&
+          IsFullThreadExtent(tz_, bound_tz)) {
+        return Evaluate(IRMutatorWithAnalyzer::VisitExpr_(call.get()));
+      }
+      thread_count = CalculateThreadExtent(tx_, bound_tx) *
+                     CalculateThreadExtent(ty_, bound_ty) *
+                     CalculateThreadExtent(tz_, bound_tz);
+      key = BarrierKey{{bound_tx->min_value, bound_tx->max_value,
+                        bound_ty->min_value, bound_ty->max_value,
+                        bound_tz->min_value, bound_tz->max_value},
+                       thread_count,
+                       scope,
+                       std::nullopt};
+    }
+    ICHECK_EQ(thread_count % warp_size_, 0)
+        << "[ThreadSync] Cannot lower a required shared-memory sync with "
+        << thread_count
+        << " participating threads. Make the guarded thread range a warp "
+           "multiple.";
     size_t barrier_id = GetOrCreateBarrierId_(key);
     Array<PrimExpr> new_args = {StringImm(scope),
                                 IntImm(DataType::Int(32), barrier_id),
@@ -417,142 +815,53 @@ private:
     return barrier_id;
   }
 
-  std::optional<size_t> TryGetDenseThreadCount_(
-      const Call &call,
-      const std::array<arith::ConstIntBound, 3> &bounds) const {
-    auto it = sync_constraints_.find(call);
-    if (it == sync_constraints_.end()) {
-      return std::nullopt;
-    }
-    std::array<IterVar, 3> thread_vars{tx_, ty_, tz_};
-    size_t thread_count = 1;
-    Array<Range> ranges;
-    for (size_t i = 0; i < thread_vars.size(); ++i) {
-      int64_t min = 0, extent = 1;
-      if (analyzer_->const_int_bound.IsBound(thread_vars[i]->var)) {
-        const auto &bound = bounds[i];
-        if (bound->min_value == arith::ConstIntBound::kNegInf ||
-            bound->max_value == arith::ConstIntBound::kPosInf ||
-            bound->min_value > bound->max_value) {
-          return std::nullopt;
-        }
-        min = bound->min_value;
-        extent = bound->max_value - min + 1;
-      }
-      DataType dtype = thread_vars[i]->var.dtype();
-      ranges.push_back(Range::FromMinExtent(make_const(dtype, min),
-                                            make_const(dtype, extent)));
-      thread_count *= extent;
-    }
-
-    for (const ConstrSet &context : it->second) {
-      // The current analyzer already assumes the branch predicates. Proving
-      // them there would be circular; start with only the bounding box.
-      arith::Analyzer proof;
-      std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> varying_vars;
-      for (size_t i = 0; i < thread_vars.size(); ++i) {
-        proof.Bind(thread_vars[i]->var, ranges[i]);
-        varying_vars.insert(thread_vars[i]->var);
-      }
-      auto is_uniform = [&](const PrimExpr &expr) {
-        bool uniform = true;
-        PostOrderVisit(expr, [&](const ObjectRef &node) {
-          if (const auto *var = node.as<VarNode>()) {
-            uniform &= !var->dtype.is_handle() &&
-                       !varying_vars.count(GetRef<Var>(var));
-          } else if (const auto *call = node.as<CallNode>()) {
-            // Pure calls can still read implicit thread state, e.g.
-            // get_warp_idx(). Only look through the identity hint likely().
-            uniform &= call->op.same_as(builtin::likely());
-          }
-        });
-        return uniform;
-      };
-      Array<PrimExpr> predicates;
-      for (const Constr &c : context.constrs_) {
-        if (c.kind == Constr::kConstr) {
-          if (!c.value.dtype().is_scalar() ||
-              SideEffect(c.value) > CallEffectKind::kPure) {
-            return std::nullopt;
-          }
-          predicates.push_back(c.value);
-        } else if (c.kind == Constr::kBindValue) {
-          if (!c.value.dtype().is_scalar() ||
-              SideEffect(c.value) > CallEffectKind::kPure) {
-            // A captured memory read is not a block-uniform parameter.
-            varying_vars.insert(c.var);
-            continue;
-          }
-          if (!is_uniform(c.value)) {
-            varying_vars.insert(c.var);
-          }
-          proof.Bind(c.var, c.value);
-        } else if (!c.var.same_as(tx_->var) && !c.var.same_as(ty_->var) &&
-                   !c.var.same_as(tz_->var)) {
-          // Conservatively keep loop/block iterators in the proof obligation.
-          varying_vars.insert(c.var);
-          c.Populate(proof);
-        }
-      }
-      // Scalar arithmetic on uniform parameters is uniform across the group.
-      // Thread-dependent predicates remain conclusions, never assumptions.
-      for (const PrimExpr &predicate : predicates) {
-        if (is_uniform(predicate)) {
-          proof.EnterConstraint(predicate);
-        }
-      }
-      for (const PrimExpr &predicate : predicates) {
-        if (!proof.CanProve(predicate)) {
-          return std::nullopt;
-        }
-      }
-    }
-    return thread_count;
-  }
-
-  /*!
-   * \brief Calculate the number of threads that satisfy current constraints.
-   *
-   * This method uses Z3's model enumeration (AllSAT) to precisely count
-   * how many thread IDs satisfy all current constraints. This is essential
-   * for cases like `if (threadIdx.x % 4 == 0)` where const_int_bound only
-   * gives us the range [0, 127] but the actual number of satisfying threads
-   * is 32 (i.e., 0, 4, 8, ..., 124).
-   *
-   * Falls back to range-based calculation if Z3 enumeration fails or returns
-   * an invalid result.
-   */
+  // Retain the existing fallback for predicates with runtime-dependent
+  // participation or launch bounds the static evaluator cannot resolve.
   size_t CalculateThreadExtent(const IterVar &iv,
                                const arith::ConstIntBound &bound) {
     if (!analyzer_->const_int_bound.IsBound(iv->var)) {
       return 1;
     }
-    auto extent = *as_const_int(iv->dom->extent);
-    // Always use Z3 enumeration to count satisfying values.
-    // This handles constraints like `tx % 4 == 0` that const_int_bound cannot
-    // detect. Z3 enumeration will return the exact count of satisfying values.
-    int64_t z3_count =
-        analyzer_->z3_prover.CountSatisfyingValues(iv->var, extent);
-    if (z3_count > 0) {
-      return static_cast<size_t>(z3_count);
+    if (iv->dom.defined()) {
+      if (const auto *extent = as_const_int(iv->dom->extent)) {
+        int64_t count =
+            analyzer_->z3_prover.CountSatisfyingValues(iv->var, *extent);
+        if (count > 0) {
+          return count;
+        }
+      }
     }
-
-    // Fallback to range-based calculation if Z3 enumeration failed
+    ICHECK(bound->min_value != arith::ConstIntBound::kNegInf &&
+           bound->max_value != arith::ConstIntBound::kPosInf)
+        << "[ThreadSync] Cannot determine the number of participating threads.";
     return static_cast<size_t>(bound->max_value - bound->min_value + 1);
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tvm::tirx::attr::thread_extent) {
-      IterVar iv = Downcast<IterVar>(op->node);
-      if (iv->thread_tag == "threadIdx.x") {
-        tx_ = iv;
-      } else if (iv->thread_tag == "threadIdx.y") {
-        ty_ = iv;
-      } else if (iv->thread_tag == "threadIdx.z") {
-        tz_ = iv;
-      }
+    if (op->attr_key != tvm::tirx::attr::thread_extent) {
+      return IRMutatorWithAnalyzer::VisitStmt_(op);
     }
-    return IRMutatorWithAnalyzer::VisitStmt_(op);
+    IterVar iv = Downcast<IterVar>(op->node);
+    if (!iv->dom.defined()) {
+      iv =
+          IterVar(Range::FromMinExtent(make_zero(op->value.dtype()), op->value),
+                  iv->var, iv->iter_type, iv->thread_tag);
+    }
+    IterVar saved_tx = tx_, saved_ty = ty_, saved_tz = tz_;
+    if (iv->thread_tag == "threadIdx.x") {
+      tx_ = iv;
+    } else if (iv->thread_tag == "threadIdx.y") {
+      ty_ = iv;
+    } else if (iv->thread_tag == "threadIdx.z") {
+      tz_ = iv;
+    }
+    env_threads_.push_back(iv);
+    Stmt result = IRMutatorWithAnalyzer::VisitStmt_(op);
+    env_threads_.pop_back();
+    tx_ = saved_tx;
+    ty_ = saved_ty;
+    tz_ = saved_tz;
+    return result;
   }
 
   bool IsFullThreadExtent(const IterVar &iv,
@@ -565,14 +874,10 @@ private:
       return true;
     }
 
-    const auto *min_node = iv->dom->min.as<IntImmNode>();
-    const auto *extent_node = iv->dom->extent.as<IntImmNode>();
-
-    int64_t min = min_node->value;
-    int64_t extent = extent_node->value;
-    int64_t max = min + extent - 1;
-
-    return min == bound->min_value && max == bound->max_value;
+    const auto *min = as_const_int(iv->dom->min);
+    const auto *extent = as_const_int(iv->dom->extent);
+    return min && extent && *min == bound->min_value &&
+           *min + *extent - 1 == bound->max_value;
   }
 
   // Member variables
@@ -587,172 +892,7 @@ private:
   // Named-barrier ids already taken in this function, including those assigned
   // by an earlier ThreadSync run for another storage scope.
   std::unordered_set<size_t> used_barrier_ids_;
-  int warp_size_;
-};
-
-struct ConditionThreadProperty {
-  bool depends_on_runtime{false};
-  bool is_block_uniform{true};
-  bool requires_hoist{false};
-
-  void Merge(const ConditionThreadProperty &other) {
-    depends_on_runtime = depends_on_runtime || other.depends_on_runtime;
-    is_block_uniform = is_block_uniform && other.is_block_uniform;
-    requires_hoist = requires_hoist || other.requires_hoist;
-  }
-};
-
-/*!
- * \brief Analyze whether an if-condition is runtime-dependent and/or uniform
- * across all threads in a block.
- *
- * For sync hoisting decisions we care about two independent properties:
- *
- * 1. Does the condition depend on runtime values such as memory loads?
- * 2. Even if it does, is it still block-uniform, i.e. identical for every
- *    thread in the block?
- *
- * Example:
- * - `token_ids[tx] != -1` is runtime-dependent and non-uniform.
- * - `batch_sizes[bx] > 0` is runtime-dependent but block-uniform.
- *
- * Runtime-dependent, non-uniform conditions use the existing conservative
- * hoisting path. Thread-only conditions that otherwise remain in place need a
- * warp-uniformity proof before ThreadPartialSyncRewriter can lower them safely.
- */
-class ConditionThreadPropertyChecker : public IRMutatorWithAnalyzer {
-public:
-  explicit ConditionThreadPropertyChecker(
-      arith::Analyzer *analyzer, const Array<IterVar> &env_threads,
-      const std::unordered_map<const VarNode *, ConditionThreadProperty>
-          &let_var_properties,
-      int warp_size = 32)
-      : IRMutatorWithAnalyzer(analyzer), env_threads_(env_threads),
-        let_var_properties_(let_var_properties), warp_size_(warp_size) {}
-
-  /*!
-   * \brief Analyze condition properties relevant to thread-sync hoisting.
-   */
-  ConditionThreadProperty AnalyzeExpr(const PrimExpr &expr) {
-    current_ = ConditionThreadProperty();
-    this->VisitExpr(expr);
-    return current_;
-  }
-
-  ConditionThreadProperty AnalyzeCondition(const PrimExpr &expr,
-                                           const IterVar &iv) {
-    current_ = ConditionThreadProperty();
-    this->VisitExpr(expr);
-    auto extent_opt = as_const_int(iv->dom->extent);
-    ICHECK(extent_opt != nullptr)
-        << "AnalyzeCondition: thread extent must be a "
-           "constant, but got: "
-        << iv->dom->extent;
-    int64_t thread_extent = *extent_opt;
-    {
-      With<arith::ConstraintContext> ctx(analyzer_, expr);
-      auto count = analyzer_->z3_prover.CountSatisfyingValues(
-          iv->var, thread_extent, /*min_consecutive=*/warp_size_);
-      if (count < 0) {
-        // ThreadPartialSyncRewriter cannot safely lower this condition.
-        current_.requires_hoist = true;
-      }
-    }
-    return current_;
-  }
-
-private:
-  StorageScope GetScope(Var buffer_var) const {
-    return StorageScope::Create(GetPtrStorageScope(std::move(buffer_var)));
-  }
-
-  bool IsThreadVar(const VarNode *op) const {
-    for (const auto &iv : env_threads_) {
-      if (iv->var.get() == op &&
-          runtime::ThreadScope::Create(iv->thread_tag).rank == 1) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  bool IsThreadLocalScope(const StorageScope &scope) const {
-    switch (scope.rank) {
-    case StorageRank::kWarp:
-    case StorageRank::kLocal:
-    case StorageRank::kWMMAMatrixA:
-    case StorageRank::kWMMAMatrixB:
-    case StorageRank::kWMMAAccumulator:
-    case StorageRank::kAMXTMM:
-    case StorageRank::kMMAMatrixA:
-    case StorageRank::kMMAMatrixB:
-    case StorageRank::kMMAMatrixC:
-    case StorageRank::kMetalSimdGroup:
-      return true;
-    case StorageRank::kGlobal:
-    case StorageRank::kShared:
-    case StorageRank::kTexture:
-      return false;
-    }
-    return false;
-  }
-
-  PrimExpr VisitExpr_(const VarNode *op) final {
-    if (IsThreadVar(op)) {
-      current_.is_block_uniform = false;
-      return GetRef<Var>(op);
-    }
-    auto it = let_var_properties_.find(op);
-    if (it != let_var_properties_.end()) {
-      current_.Merge(it->second);
-    } else {
-      // A kernel parameter, blockIdx or an enclosing serial loop var has no
-      // compile-time value, so the participating set is unknown. Leave
-      // is_block_uniform alone, so a condition built only from these
-      // (`bx < 2`, `flags[bx] > 0`) keeps its sync in place.
-      current_.depends_on_runtime = true;
-    }
-    return GetRef<Var>(op);
-  }
-
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    current_.depends_on_runtime = true;
-    // Do not mark local-scope loads as non-block-uniform solely based on
-    // storage scope. Thread-local buffers (fragments) commonly hold
-    // block-uniform data when populated from block-uniform global addresses
-    // (e.g., T.copy(BlockMask[blockIdx.y, :], fragment)). If the load
-    // indices actually depend on threadIdx, the recursive visit of indices
-    // below (via IRMutatorWithAnalyzer::VisitExpr_) will correctly set
-    // is_block_uniform = false through VisitExpr_(VarNode*).
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
-  }
-
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_access_ptr()) ||
-        op->op.same_as(builtin::address_of())) {
-      current_.depends_on_runtime = true;
-      // Do not mark local-scope tvm_access_ptr loads as non-block-uniform
-      // solely based on storage scope. Thread-local buffers (fragments)
-      // commonly hold block-uniform data when populated from block-uniform
-      // global addresses (e.g., a per-thread fragment that every thread
-      // fills with the same global value). If the access indices actually
-      // depend on threadIdx, the recursive visit of args below (via
-      // IRMutatorWithAnalyzer::VisitExpr_) will correctly mark the
-      // condition as non-block-uniform through VisitExpr_(VarNode*).
-      //
-      // Mirrors the BufferLoadNode handling above(#90299d68); without this,
-      // conditions like `T.any_of(local_fragment[:])` get hoisted out of the
-      // if-body and break write-before-read sync between shared-memory loads
-      // and mma/tma reads.
-    }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
-  }
-
-private:
-  ConditionThreadProperty current_;
-  const Array<IterVar> &env_threads_;
-  const std::unordered_map<const VarNode *, ConditionThreadProperty>
-      &let_var_properties_;
+  Array<IterVar> env_threads_;
   int warp_size_;
 };
 
@@ -878,88 +1018,6 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     }
     shared_memory_alias_byte_offsets_[alias_var.get()] = byte_offset;
   }
-  IterVar GetThreadVar(const std::string &tag) const {
-    for (const auto &iv : env_threads_) {
-      if (iv->thread_tag == tag) {
-        return iv;
-      }
-    }
-    LOG(FATAL) << "Thread variable " << tag << " not found";
-    return IterVar();
-  }
-  /*!
-   * \brief Try to prove that every thread reaches the same verdict on
-   *        \p condition, using the live constraint set as premises.
-   *
-   * `CanProve` quantifies over the free variables, so this is the
-   * `forall unknowns, forall tx1, tx2` question -- which is how `tx < n` comes
-   * out uniform under `assume(n % 128 == 0)`. Only ever *adds* uniformity to
-   * the syntactic estimate: failing to prove agreement is not a proof of the
-   * reverse.
-   */
-  bool IsBlockUniformCondition(const PrimExpr &condition) {
-    Map<Var, PrimExpr> sub1, sub2;
-    for (const auto &iv : env_threads_) {
-      if (runtime::ThreadScope::Create(iv->thread_tag).rank != 1)
-        continue;
-      sub1.Set(iv->var, Var(iv->var->name_hint + "<T1>", iv->var.dtype()));
-      sub2.Set(iv->var, Var(iv->var->name_hint + "<T2>", iv->var.dtype()));
-    }
-    if (sub1.empty()) {
-      // Nothing is indexed by a thread, so the condition cannot diverge.
-      return true;
-    }
-    ConstrSet cset = GetConstrSet();
-    ConstrSet c1 =
-        cset.RenameFrom("<T1>", sub1, std::nullopt, /*rename_ranges=*/false);
-    ConstrSet c2 =
-        cset.RenameFrom("<T2>", sub2, std::nullopt, /*rename_ranges=*/false);
-    arith::Analyzer analyzer;
-    c1.ToConstraints().Merge(c2.ToConstraints()).Populate(analyzer);
-    PrimExpr lhs = Substitute(condition, sub1);
-    PrimExpr rhs = Substitute(condition, sub2);
-    // Spelled out rather than as an equality so that it stays a boolean query.
-    PrimExpr agree = tirx::Or(tirx::And(lhs, rhs),
-                              tirx::And(tirx::Not(lhs), tirx::Not(rhs)));
-    return analyzer.CanProve(agree);
-  }
-
-  /*! \brief Return whether every hardware warp agrees on \p condition. */
-  bool IsWarpUniformCondition(const PrimExpr &condition) {
-    Map<Var, PrimExpr> sub1, sub2;
-    for (const auto &iv : env_threads_) {
-      if (runtime::ThreadScope::Create(iv->thread_tag).rank != 1)
-        continue;
-      sub1.Set(iv->var, Var(iv->var->name_hint + "<T1>", iv->var.dtype()));
-      sub2.Set(iv->var, Var(iv->var->name_hint + "<T2>", iv->var.dtype()));
-    }
-    if (sub1.empty()) {
-      return true;
-    }
-
-    DataType index_dtype = DataType::Int(64);
-    PrimExpr linear_thread_id = MakeLinearThreadId(env_threads_);
-
-    ConstrSet cset = GetConstrSet();
-    ConstrSet c1 =
-        cset.RenameFrom("<T1>", sub1, std::nullopt, /*rename_ranges=*/false);
-    ConstrSet c2 =
-        cset.RenameFrom("<T2>", sub2, std::nullopt, /*rename_ranges=*/false);
-    arith::Analyzer analyzer;
-    c1.ToConstraints().Merge(c2.ToConstraints()).Populate(analyzer);
-
-    PrimExpr lhs = Substitute(condition, sub1);
-    PrimExpr rhs = Substitute(condition, sub2);
-    PrimExpr linear1 = Substitute(linear_thread_id, sub1);
-    PrimExpr linear2 = Substitute(linear_thread_id, sub2);
-    PrimExpr warp_size = make_const(index_dtype, warp_size_);
-    PrimExpr same_warp =
-        FloorDiv(linear1, warp_size) == FloorDiv(linear2, warp_size);
-    PrimExpr agree = tirx::Or(tirx::And(lhs, rhs),
-                              tirx::And(tirx::Not(lhs), tirx::Not(rhs)));
-    return analyzer.CanProve(tirx::Or(tirx::Not(same_warp), agree));
-  }
-
   void VisitExpr_(const BufferLoadNode *op) final {
     Var buf = op->buffer->data;
     buffer_data_to_buffer_.Set(GetRef<Var>(buf.get()), op->buffer);
@@ -1041,9 +1099,6 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     // clear access entry.
     curr_stmt_.access.clear();
     allow_append_ = false;
-    // Record let var properties
-    auto let_prop = AnalyzeExprProperty(op->value);
-    let_var_properties_[op->var.get()] = let_prop;
   }
   void VisitStmt_(const SBlockNode *op) final {
     auto block = Downcast<SBlock>(op);
@@ -1193,49 +1248,15 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     bool has_syncs_inside = !syncs_in_then.empty() || !syncs_in_else.empty();
 
     if (has_syncs_inside) {
-      // Runtime-dependent conditions are only problematic when they can differ
-      // across threads in the same block. Block-uniform runtime conditions
-      // such as `batch_sizes[blockIdx.z] > 0` are safe to keep in-place.
-      //
-      // Separately, some threadIdx-only non-uniform conditions still need
-      // hoisting when ThreadPartialSyncRewriter cannot lower them safely.
-      arith::Analyzer analyzer;
-      ConstrSet constr_set = GetConstrSet();
-      constr_set.Populate(analyzer);
-      ConditionThreadPropertyChecker checker(&analyzer, env_threads_,
-                                             let_var_properties_, warp_size_);
-      IterVar tx = GetThreadVar("threadIdx.x");
-      auto must_hoist = [&](const PrimExpr &branch_condition,
-                            const char *branch_name) {
-        auto condition_prop = checker.AnalyzeCondition(branch_condition, tx);
-        bool may_hoist =
-            condition_prop.depends_on_runtime || condition_prop.requires_hoist;
-        bool proven_uniform =
-            may_hoist && IsBlockUniformCondition(branch_condition);
-        bool is_block_uniform =
-            condition_prop.is_block_uniform || proven_uniform;
-        bool should_hoist =
-            (condition_prop.depends_on_runtime && !is_block_uniform) ||
-            (condition_prop.requires_hoist && !proven_uniform);
-
-        if (!should_hoist && !is_block_uniform &&
-            !IsWarpUniformCondition(branch_condition)) {
-          LOG(FATAL)
-              << "[ThreadSync] Cannot lower a required shared-memory sync "
-                 "inside the "
-              << branch_name
-              << " branch: its participating threads are not warp-uniform. "
-                 "A partial barrier requires every non-exited thread in each "
-                 "participating warp to reach the barrier. Condition: "
-              << branch_condition;
-        }
-        return should_hoist;
+      ConstrSet context = GetConstrSet();
+      // Thread-only predicates are checked when the barrier's actual enclosing
+      // guards are known. Only unresolved runtime divergence needs hoisting.
+      auto must_hoist = [&](const PrimExpr &condition) {
+        return AnalyzeThreadGuards(context, env_threads_, condition)
+            .runtime_divergent;
       };
-
-      bool hoist_then =
-          !syncs_in_then.empty() && must_hoist(op->condition, "then");
-      bool hoist_else = !syncs_in_else.empty() &&
-                        must_hoist(tirx::Not(op->condition), "else");
+      bool hoist_then = !syncs_in_then.empty() && must_hoist(op->condition);
+      bool hoist_else = !syncs_in_else.empty() && must_hoist(!op->condition);
       if (hoist_then || hoist_else) {
         LOG(WARNING)
             << "[ThreadSync] Hoisting sync out of an if whose condition is not "
@@ -1701,15 +1722,6 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
   const Array<IterVar> &env_threads() const { return env_threads_; }
 
 private:
-  ConditionThreadProperty AnalyzeExprProperty(const PrimExpr &expr) const {
-    arith::Analyzer analyzer;
-    ConstrSet constr_set = GetConstrSet();
-    constr_set.Populate(analyzer);
-    ConditionThreadPropertyChecker checker(&analyzer, env_threads_,
-                                           let_var_properties_, warp_size_);
-    return checker.AnalyzeExpr(expr);
-  }
-
   bool Enabled(const VarNode *buf, const StorageScope &scope) {
     return in_device_env() && scope == sync_scope_;
   }
@@ -1732,10 +1744,6 @@ private:
   StmtEntry curr_stmt_;
   // The involving threads
   Array<IterVar> env_threads_;
-  // Thread-uniform/runtime properties for let-bound vars visible in the
-  // current lexical scope.
-  std::unordered_map<const VarNode *, ConditionThreadProperty>
-      let_var_properties_;
   // The buffer map
   Map<Var, Buffer> buffer_data_to_buffer_;
   // synchronization scope
